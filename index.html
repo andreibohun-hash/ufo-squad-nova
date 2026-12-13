@@ -80441,10 +80441,28 @@ function started(s){
   if(s.level.id>1)s.clock=s.t;
   emit(s,'start',{level:s.level.id});
 }
-function beginStroke(s,point){
+function queuedEnd(s){
+  for(let i=s.route.length-1;i>=0;i--)if(s.route[i].endLoop)return i+1;
+  return 0;
+}
+function beginStroke(s,point,redirect=false){
   if(s.status!=='play')return;
-  started(s);s.route.length=0;s.pressed=true;
-  s.strokeStart=s.travel;
+  started(s);
+  // Пока капитан бежит, следующий жест продолжает уже распознанную петлю.
+  // Недорисованную линию можно заменить. Простой тап отменяет весь остаток пути.
+  let keep=0;
+  if(!redirect&&s.route.length){
+    keep=queuedEnd(s);
+    if(!s.pressed&&keep<s.route.length){
+      const ring=preview(s),last=s.route.at(-1);
+      // Случайный перехлёст посреди длинной линии не должен блокировать исправление.
+      if(ring.ids.length&&last.planned-ring.poly.at(-1).s<=CFG.warnGap){
+        last.endLoop=true;
+        keep=s.route.length;
+      }
+    }
+  }
+  s.route.length=keep;s.pressed=true;
   addPoint(s,point,true);
 }
 function addPoint(s,p,force=false){
@@ -80537,8 +80555,17 @@ function record(s,x,z,probe){
 }
 // Подсветка использует тот же семплер, порог и многоугольник, что и действующий строй.
 function preview(s){
-  const probe={...s,hist:s.hist.slice()};
-  for(const p of s.route){const hit=record(probe,p.x,p.z,true);if(hit)return hit}
+  const start=queuedEnd(s),probe={...s,hist:s.hist.slice()};
+  if(start){
+    // Прогноз рисуем для последнего жеста. За границей прошлой петли след начинается заново.
+    const a=s.route[start-1];
+    probe.hist=[{x:a.x,z:a.z,s:a.planned}];
+    probe.travel=probe.floor=a.planned;
+  }
+  for(let i=start;i<s.route.length;i++){
+    const p=s.route[i],hit=record(probe,p.x,p.z,true);
+    if(hit)return hit;
+  }
   const ring=findLoop(probe,CFG.help);
   return ring||{ids:[],blocked:[],poly:[]};
 }
@@ -80557,12 +80584,14 @@ function move(s,dir){
   }
   while(budget>.000001&&s.route.length&&s.status==='play'){
     const a=s.route[0],d=distance(a,p),k=Math.min(budget,d);
-    if(d<=budget+.000001)s.route.shift();
+    const arrived=d<=budget+.000001;
+    if(arrived)s.route.shift();
     if(d<.000001)continue;
     p.dx=(a.x-p.x)/d;p.dz=(a.z-p.z)/d;
     p.x+=p.dx*k;p.z+=p.dz*k;
     s.moving=true;budget-=k;
     record(s,p.x,p.z,false);
+    if(arrived&&a.endLoop&&s.status==='play')resolveLoop(s,true);
   }
   if(!s.pressed && !s.route.length && !norm && (s.moving||was) && s.status==='play')resolveLoop(s,true);
 }
@@ -82251,8 +82280,11 @@ function sparkle(c,x,y,r,color,rot=0){
   c.closePath();c.fillStyle=color;c.fill();c.restore();
 }
 function label(c,txt,x,y,size,color,rotation=0){
-  c.save();c.translate(x,y);c.rotate(rotation);
+  c.save();
   c.font=(/[А-яёЁ]/.test(txt)?'1000 '+size+'px Nunito':'700 '+size+'px Fredoka,Nunito');
+  const width=c.measureText(txt).width+size*.35;
+  const scale=Math.min(1,(K.viewport-28)/width),inset=width*scale*.5+10;
+  c.translate(clamp(x,inset,K.viewport-inset),y);c.rotate(rotation);c.scale(scale,scale);
   c.textAlign='center';c.textBaseline='middle';c.lineJoin='round';c.lineCap='round';
   c.lineWidth=Math.max(2.6,.2*size);c.strokeStyle=ink;c.fillStyle=color;
   c.strokeText(txt,0,size*.096);c.strokeText(txt,0,0);c.fillText(txt,0,0);c.restore();
@@ -82435,13 +82467,19 @@ class FX{
     c.save();c.lineCap='round';c.lineJoin='round';
     c.beginPath();
     for(let i=0;i<pts.length;i++){
-      const p=v.project(pts[i].x,.044,pts[i].z);
+      const pt=pts[i],p=v.project(pt.x,.044,pt.z);
       if(!i)c.moveTo(p.x,p.y);else c.lineTo(p.x,p.y);
+      if(!pt.endLoop&&i<pts.length-1)continue;
+      c.strokeStyle='#16305183';c.lineWidth=8.05;c.stroke();
+      c.strokeStyle=pt.endLoop?mint:color;c.lineWidth=4.64;c.stroke();
+      c.strokeStyle='#fffef4ee';c.setLineDash([6.7,9.3]);c.lineDashOffset=-t*33;c.lineWidth=2.69;c.stroke();
+      c.setLineDash([]);
+      if(pt.endLoop){
+        circle(c,p.x,p.y,8.5,ink);circle(c,p.x,p.y,6,mint);circle(c,p.x,p.y,3.4,milk);
+        c.beginPath();c.moveTo(p.x,p.y);
+      }
     }
-    c.strokeStyle='#16305183';c.lineWidth=8.05;c.stroke();
-    c.strokeStyle=color;c.lineWidth=4.64;c.stroke();
-    c.strokeStyle='#fffef4ee';c.setLineDash([6.7,9.3]);c.lineDashOffset=-t*33;c.lineWidth=2.69;c.stroke();
-    c.setLineDash([]);circle(c,q.x,q.y,10,'#24335596');circle(c,q.x,q.y,7,color);circle(c,q.x,q.y,4,milk);
+    circle(c,q.x,q.y,10,'#24335596');circle(c,q.x,q.y,7,color);circle(c,q.x,q.y,4,milk);
     if(locked){
       c.globalAlpha=.18;c.beginPath();for(const a of v.preview.poly){const n=v.project(a.x,.04,a.z);c.lineTo(n.x,n.y)}
       c.fillStyle=mint;c.closePath();c.fill();
@@ -82525,11 +82563,10 @@ class FX{
       if(f>=1){this.list.splice(i,1);continue}
       if(f<0)continue;
       const p=v.project(e.x,e.high,e.z);
-      const w=e.size*Math.min(6.76,e.text.length*.54)*.5;
-      const x=clamp(p.x,w+13,v.width-w-13),y=clamp(p.y-58*(1-(1-f)**2),137,v.height-96);
+      const y=clamp(p.y-58*(1-(1-f)**2),137,v.height-96);
       const k=.74+.26*smooth(f*8)+.145*Math.sin(Math.PI*clamp(f*5,0,1));
       c.globalAlpha=Math.min(1,4.8*(1-f));
-      label(c,e.text,x,y,e.size*k,e.col,-.067);
+      label(c,e.text,p.x,y,e.size*k,e.col,-.067);
     }
     c.globalAlpha=1;
     if(game.guidance?.large){
@@ -83059,7 +83096,7 @@ class Game{
     if(p){
       try{this.view.canvas.releasePointerCapture(p.id)}catch{}
       if(!cancel&&s.status==='play'&&!p.stick){
-        if(!p.moved)beginStroke(s,p.start);
+        if(!p.moved)beginStroke(s,p.start,true);
         else addPoint(s,this.view.unproject(p.x,p.y),true);
         endStroke(s);
       }else if(cancel){s.pressed=false}
@@ -83168,7 +83205,7 @@ class Game{
       if(['catch','miss','size','ready','hit','win','lose','stomp','snort','honk'].includes(ev.name))this.audio.play(ev.name,ev);
       if(ev.name==='catch'){
         this.effect('lift',ev.duration+.61);this.effect('spark',1.14);
-        this.nextHint=s.t+1.65;this.pick=null;
+        this.nextHint=s.t+1.65;this.pick=null;this.dirty=true;
         if(!this.view.reduced)vibrate(ev.win?[30,63,64]:ev.combo>1?24:11);
       }
       if(ev.name==='hit'){this.effect('bump',.54);if(!this.view.reduced)vibrate([11,30,19])}
